@@ -45,39 +45,66 @@ with col2:
     )
 
 VOICE_OPTIONS = {
-    "fr-FR-HenriNeural": "Henri (fr-FR-HenriNeural — Examiner / Prompt)",
-    "fr-BE-GerardNeural": "Gérard (fr-BE-GerardNeural — Candidate / Model)",
-    "fr-FR-DeniseNeural": "Denise (fr-FR-DeniseNeural — Female FR)",
-    "fr-CA-SylvieNeural": "Sylvie (fr-CA-SylvieNeural — Female CA)",
-    "fr-CA-JeanNeural": "Jean (fr-CA-JeanNeural — Male CA)",
+    "fr-FR-HenriNeural": "Henri (fr-FR-HenriNeural — French Male)",
+    "fr-BE-GerardNeural": "Gérard (fr-BE-GerardNeural — French BE Male)",
+    "fr-FR-DeniseNeural": "Denise (fr-FR-DeniseNeural — French Female)",
+    "fr-CA-SylvieNeural": "Sylvie (fr-CA-SylvieNeural — French CA Female)",
+    "fr-CA-JeanNeural": "Jean (fr-CA-JeanNeural — French CA Male)",
+    "en-US-AndrewNeural": "Andrew (en-US-AndrewNeural — English US Male)",
+    "en-US-JennyNeural": "Jenny (en-US-JennyNeural — English US Female)",
+    "en-GB-RyanNeural": "Ryan (en-GB-RyanNeural — English UK Male)",
+    "en-GB-SoniaNeural": "Sonia (en-GB-SoniaNeural — English UK Female)",
+    "en-CA-LiamNeural": "Liam (en-CA-LiamNeural — English CA Male)",
+    "en-CA-ClaraNeural": "Clara (en-CA-ClaraNeural — English CA Female)",
 }
+
+# Auto-select English/French defaults based on the CSV header row
+default_front_idx = 0  # fr-FR-HenriNeural
+default_back_idx = 1   # fr-BE-GerardNeural
+voice_keys = list(VOICE_OPTIONS.keys())
+
+if uploaded_file is not None:
+    try:
+        preview_text = uploaded_file.getvalue().decode("utf-8-sig", errors="replace")
+        first_line = preview_text.splitlines()[0] if preview_text.splitlines() else ""
+        delim = "\t" if uploaded_file.name.lower().endswith(".tsv") or "\t" in first_line else ","
+        hdr = next(csv.reader(io.StringIO(first_line), delimiter=delim), [])
+        if len(hdr) >= 1 and any(k in hdr[0].lower() for k in ("english", "anglais", "en ")):
+            default_front_idx = voice_keys.index("en-US-AndrewNeural")
+        if len(hdr) >= 2 and any(k in hdr[1].lower() for k in ("french", "français", "francais", "fr ")):
+            default_back_idx = voice_keys.index("fr-FR-HenriNeural")
+        elif len(hdr) >= 2 and any(k in hdr[1].lower() for k in ("english", "anglais", "en ")):
+            default_back_idx = voice_keys.index("en-US-AndrewNeural")
+    except Exception:
+        pass
 
 col3, col4 = st.columns(2)
 with col3:
     voice_front = st.selectbox(
         "Front Card Voice (Prompt / Question)",
-        options=list(VOICE_OPTIONS.keys()),
-        index=0,
+        options=voice_keys,
+        index=default_front_idx,
         format_func=lambda k: VOICE_OPTIONS[k],
     )
 with col4:
     voice_back = st.selectbox(
         "Back Card Voice (Answer / Model)",
-        options=list(VOICE_OPTIONS.keys()),
-        index=1,
+        options=voice_keys,
+        index=default_back_idx,
         format_func=lambda k: VOICE_OPTIONS[k],
     )
 
 # --- Helper Functions ---
-def clean_for_tts(text: str) -> str:
+def clean_for_tts(text: str, is_french: bool = True) -> str:
     t = text.strip()
-    t = re.sub(r"^(Candidat|Examinateur|Ami\(e\)|Responsable)(?:\s*\([^)]+\))?\s*:\s*", "", t, flags=re.MULTILINE)
-    t = re.sub(r"\(e\)", "", t)
-    t = re.sub(r"\(ne\)", "", t)
-    t = re.sub(r"s'il/elle", "s'il", t)
-    t = re.sub(r"il/elle", "il", t)
-    t = re.sub(r"le/la", "le", t)
-    t = re.sub(r"\bEx\.\s*:", "Exemple :", t)
+    if is_french:
+        t = re.sub(r"^(Candidat|Examinateur|Ami\(e\)|Responsable)(?:\s*\([^)]+\))?\s*:\s*", "", t, flags=re.MULTILINE)
+        t = re.sub(r"\(e\)", "", t)
+        t = re.sub(r"\(ne\)", "", t)
+        t = re.sub(r"s'il/elle", "s'il", t)
+        t = re.sub(r"il/elle", "il", t)
+        t = re.sub(r"le/la", "le", t)
+        t = re.sub(r"\bEx\.\s*:", "Exemple :", t)
     t = t.replace(" + ", " plus ").replace("’", "'").replace("…", "...").replace("«", "").replace("»", "")
     t = re.sub(r"\s*\n+\s*", " ... ", t)
     return t.strip()
@@ -97,7 +124,7 @@ def parse_cards(raw_bytes: bytes, filename: str):
         return []
 
     first_col = rows[0][0].strip().lower()
-    header_keywords = ("front", "consigne", "prompt", "question", "recto")
+    header_keywords = ("front", "consigne", "prompt", "question", "recto", "english", "french", "anglais", "français")
     start_idx = 1 if any(k in first_col for k in header_keywords) else 0
 
     cards = []
@@ -110,7 +137,8 @@ def parse_cards(raw_bytes: bytes, filename: str):
     return cards
 
 async def synthesize_clip(text: str, voice: str, rate: str, filepath: str):
-    communicate = edge_tts.Communicate(clean_for_tts(text), voice, rate=rate)
+    is_fr = voice.startswith("fr-")
+    communicate = edge_tts.Communicate(clean_for_tts(text, is_french=is_fr), voice, rate=rate)
     await communicate.save(filepath)
 
 async def build_apkg(cards, final_deck_name: str, safe_stem: str, v_front: str, v_back: str, rate: str, progress_bar):
