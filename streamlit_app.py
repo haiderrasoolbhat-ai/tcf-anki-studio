@@ -1,13 +1,9 @@
-# ==============================================================================
-# TCF Canada — Anki Audio Deck Generator (Streamlit Web App)
-# Works both locally on PC and deployed free on Streamlit Community Cloud!
-# ==============================================================================
-
 import os
 import re
 import csv
 import io
 import time
+import shutil
 import tempfile
 import asyncio
 import streamlit as st
@@ -22,7 +18,6 @@ st.markdown(
     "Edge-TTS audio tracks are synthesized automatically and packaged into a ready-to-share **`.apkg`** Anki file."
 )
 
-# --- UI Controls ---
 uploaded_file = st.file_uploader("Upload CSV or TSV file", type=["csv", "tsv", "txt"])
 
 col1, col2 = st.columns(2)
@@ -57,23 +52,23 @@ VOICE_OPTIONS = {
     "en-CA-LiamNeural": "Liam (en-CA-LiamNeural — English CA Male)",
     "en-CA-ClaraNeural": "Clara (en-CA-ClaraNeural — English CA Female)",
 }
+voice_keys = list(VOICE_OPTIONS.keys())
 
-# Auto-select English/French defaults based on the CSV header row
 default_front_idx = 0  # fr-FR-HenriNeural
 default_back_idx = 1   # fr-BE-GerardNeural
-voice_keys = list(VOICE_OPTIONS.keys())
+file_key = uploaded_file.name if uploaded_file is not None else "none"
 
 if uploaded_file is not None:
     try:
         preview_text = uploaded_file.getvalue().decode("utf-8-sig", errors="replace")
         first_line = preview_text.splitlines()[0] if preview_text.splitlines() else ""
         delim = "\t" if uploaded_file.name.lower().endswith(".tsv") or "\t" in first_line else ","
-        hdr = next(csv.reader(io.StringIO(first_line), delimiter=delim), [])
-        if len(hdr) >= 1 and any(k in hdr[0].lower() for k in ("english", "anglais", "en ")):
+        hdr = [h.strip().lower() for h in next(csv.reader(io.StringIO(first_line), delimiter=delim), [])]
+        if len(hdr) >= 1 and (hdr[0] == "en" or any(k in hdr[0] for k in ("english", "anglais"))):
             default_front_idx = voice_keys.index("en-US-AndrewNeural")
-        if len(hdr) >= 2 and any(k in hdr[1].lower() for k in ("french", "français", "francais", "fr ")):
+        if len(hdr) >= 2 and (hdr[1] == "fr" or any(k in hdr[1] for k in ("french", "français", "francais"))):
             default_back_idx = voice_keys.index("fr-FR-HenriNeural")
-        elif len(hdr) >= 2 and any(k in hdr[1].lower() for k in ("english", "anglais", "en ")):
+        elif len(hdr) >= 2 and (hdr[1] == "en" or any(k in hdr[1] for k in ("english", "anglais"))):
             default_back_idx = voice_keys.index("en-US-AndrewNeural")
     except Exception:
         pass
@@ -84,6 +79,7 @@ with col3:
         "Front Card Voice (Prompt / Question)",
         options=voice_keys,
         index=default_front_idx,
+        key=f"voice_front_{file_key}",
         format_func=lambda k: VOICE_OPTIONS[k],
     )
 with col4:
@@ -91,10 +87,10 @@ with col4:
         "Back Card Voice (Answer / Model)",
         options=voice_keys,
         index=default_back_idx,
+        key=f"voice_back_{file_key}",
         format_func=lambda k: VOICE_OPTIONS[k],
     )
 
-# --- Helper Functions ---
 def clean_for_tts(text: str, is_french: bool = True) -> str:
     t = text.strip()
     if is_french:
@@ -105,7 +101,14 @@ def clean_for_tts(text: str, is_french: bool = True) -> str:
         t = re.sub(r"il/elle", "il", t)
         t = re.sub(r"le/la", "le", t)
         t = re.sub(r"\bEx\.\s*:", "Exemple :", t)
-    t = t.replace(" + ", " plus ").replace("’", "'").replace("…", "...").replace("«", "").replace("»", "")
+    t = (
+        t.replace(" + ", " plus ")
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace("…", "...")
+        .replace("«", "")
+        .replace("»", "")
+    )
     t = re.sub(r"\s*\n+\s*", " ... ", t)
     return t.strip()
 
@@ -118,14 +121,13 @@ def parse_cards(raw_bytes: bytes, filename: str):
     if not lines:
         return []
     delimiter = "\t" if filename.lower().endswith(".tsv") or "\t" in lines[0] else ","
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    rows = list(reader)
+    rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
     if not rows:
         return []
 
-    first_col = rows[0][0].strip().lower()
-    header_keywords = ("front", "consigne", "prompt", "question", "recto", "english", "french", "anglais", "français")
-    start_idx = 1 if any(k in first_col for k in header_keywords) else 0
+    header_keywords = ("front", "back", "consigne", "prompt", "question", "recto", "verso", "english", "french", "anglais", "français")
+    first_row = " ".join(c.strip().lower() for c in rows[0][:2])
+    start_idx = 1 if any(k in first_row for k in header_keywords) else 0
 
     cards = []
     for row in rows[start_idx:]:
@@ -136,10 +138,21 @@ def parse_cards(raw_bytes: bytes, filename: str):
             cards.append((front, back, tags))
     return cards
 
-async def synthesize_clip(text: str, voice: str, rate: str, filepath: str):
+async def synthesize_clip(text: str, voice: str, rate: str, filepath: str, retries: int = 4):
     is_fr = voice.startswith("fr-")
-    communicate = edge_tts.Communicate(clean_for_tts(text, is_french=is_fr), voice, rate=rate)
-    await communicate.save(filepath)
+    cleaned = clean_for_tts(text, is_french=is_fr)
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            communicate = edge_tts.Communicate(cleaned, voice, rate=rate)
+            await communicate.save(filepath)
+            if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
+                return
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                await asyncio.sleep(1.5 * attempt)
+    raise RuntimeError(f"TTS failed after {retries} attempts for voice '{voice}': {last_err}")
 
 async def build_apkg(cards, final_deck_name: str, safe_stem: str, v_front: str, v_back: str, rate: str, progress_bar):
     ts = int(time.time())
@@ -182,42 +195,44 @@ async def build_apkg(cards, final_deck_name: str, safe_stem: str, v_front: str, 
     temp_dir = tempfile.mkdtemp(prefix="tcf_anki_")
     media_files = []
 
-    total = len(cards)
-    for idx, (front, back, tags) in enumerate(cards, start=1):
-        q_file = f"{safe_stem}_{ts}_q_{idx:03d}.mp3"
-        a_file = f"{safe_stem}_{ts}_a_{idx:03d}.mp3"
-        q_path = os.path.join(temp_dir, q_file)
-        a_path = os.path.join(temp_dir, a_file)
+    try:
+        total = len(cards)
+        for idx, (front, back, tags) in enumerate(cards, start=1):
+            q_file = f"{safe_stem}_{ts}_q_{idx:03d}.mp3"
+            a_file = f"{safe_stem}_{ts}_a_{idx:03d}.mp3"
+            q_path = os.path.join(temp_dir, q_file)
+            a_path = os.path.join(temp_dir, a_file)
 
-        await synthesize_clip(front, v_front, rate, q_path)
-        await synthesize_clip(back, v_back, rate, a_path)
-        media_files.extend([q_path, a_path])
+            await synthesize_clip(front, v_front, rate, q_path)
+            await asyncio.sleep(0.35)
+            await synthesize_clip(back, v_back, rate, a_path)
+            await asyncio.sleep(0.35)
+            media_files.extend([q_path, a_path])
 
-        deck.add_note(genanki.Note(
-            model=anki_model,
-            fields=[format_html(front), f"[sound:{q_file}]", format_html(back), f"[sound:{a_file}]", tags],
-            tags=tags.split(),
-        ))
-        progress_bar.progress(idx / total, text=f"Synthesizing audio: {idx} / {total} cards...")
+            deck.add_note(genanki.Note(
+                model=anki_model,
+                fields=[format_html(front), f"[sound:{q_file}]", format_html(back), f"[sound:{a_file}]", tags],
+                tags=tags.split(),
+            ))
+            progress_bar.progress(idx / total, text=f"Synthesizing audio: {idx} / {total} cards...")
 
-    apkg_path = os.path.join(temp_dir, f"{safe_stem}_Audio.apkg")
-    pkg = genanki.Package(deck)
-    pkg.media_files = media_files
-    pkg.write_to_file(apkg_path)
+        apkg_path = os.path.join(temp_dir, f"{safe_stem}_Audio.apkg")
+        pkg = genanki.Package(deck)
+        pkg.media_files = media_files
+        pkg.write_to_file(apkg_path)
 
-    with open(apkg_path, "rb") as f:
-        apkg_bytes = f.read()
+        with open(apkg_path, "rb") as f:
+            apkg_bytes = f.read()
 
-    # Optional: Also save locally if C:\AudioProject\audio_tcf_canada exists
-    local_dir = r"C:\AudioProject\audio_tcf_canada"
-    if os.path.exists(local_dir):
-        local_out = os.path.join(local_dir, f"{safe_stem}_Audio.apkg")
-        with open(local_out, "wb") as lf:
-            lf.write(apkg_bytes)
+        local_dir = r"C:\AudioProject\audio_tcf_canada"
+        if os.path.exists(local_dir):
+            with open(os.path.join(local_dir, f"{safe_stem}_Audio.apkg"), "wb") as lf:
+                lf.write(apkg_bytes)
 
-    return apkg_bytes
+        return apkg_bytes
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
-# --- Generate Action ---
 if uploaded_file is not None:
     cards = parse_cards(uploaded_file.getvalue(), uploaded_file.name)
     st.info(f"Loaded **{len(cards)} flashcards** from `{uploaded_file.name}`.")
