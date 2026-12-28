@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import json
 import mimetypes
 import os
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import wave
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -279,45 +281,70 @@ def _generate_json_with_retry(client, model: str, prompt: str, media_part, attem
 
 def analyse_media(api_key: str, model: str, media_bytes: bytes, filename: str,
                   mime_type: str, prompt: str) -> dict[str, Any]:
+    """
+    Analyse media with Gemini.
+
+    Small audio segments are sent inline instead of being uploaded to the
+    Gemini Files API. This avoids FileService.CreateFile authentication
+    failures and is ideal for the 10-minute MP3 chunks used by this app.
+    Larger media uses the Files API because inline requests have size limits.
+    """
     client = genai.Client(api_key=api_key)
-    suffix = Path(filename).suffix or ".bin"
     remote_file = None
     temp_path = None
+
+    # Gemini inline media requests are limited in size. Keep a safety margin.
+    use_inline = (
+        mime_type.startswith("audio/")
+        and len(media_bytes) <= 18 * 1024 * 1024
+    )
+
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp.write(media_bytes)
-            temp_path = tmp.name
-        remote_file = client.files.upload(
-            file=temp_path,
-            config={"mime_type": mime_type},
-        )
+        if use_inline:
+            media_part = types.Part.from_bytes(
+                data=media_bytes,
+                mime_type=mime_type,
+            )
+        else:
+            suffix = Path(filename).suffix or ".bin"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(media_bytes)
+                temp_path = tmp.name
 
-        deadline = time.time() + 300
-        while getattr(getattr(remote_file, "state", None), "name", "") == "PROCESSING":
-            if time.time() > deadline:
-                raise TimeoutError(
-                    "Gemini is still processing this audio after 5 minutes. Try again later."
-                )
-            time.sleep(2)
-            remote_file = client.files.get(name=remote_file.name)
-
-        state = getattr(getattr(remote_file, "state", None), "name", "")
-        if state and state not in {"ACTIVE", "SUCCEEDED"}:
-            raise RuntimeError(
-                f"Gemini media processing failed (state: {state}). "
-                "Try converting the source file to MP3, WAV or MP4."
+            remote_file = client.files.upload(
+                file=temp_path,
+                config={"mime_type": mime_type},
             )
 
-        media_part = types.Part.from_uri(
-            file_uri=remote_file.uri,
-            mime_type=mime_type,
-        )
+            deadline = time.time() + 300
+            while getattr(getattr(remote_file, "state", None), "name", "") == "PROCESSING":
+                if time.time() > deadline:
+                    raise TimeoutError(
+                        "Gemini is still processing this media after 5 minutes. "
+                        "Try again later."
+                    )
+                time.sleep(2)
+                remote_file = client.files.get(name=remote_file.name)
+
+            state = getattr(getattr(remote_file, "state", None), "name", "")
+            if state and state not in {"ACTIVE", "SUCCEEDED"}:
+                raise RuntimeError(
+                    f"Gemini media processing failed (state: {state}). "
+                    "Try converting the source file to MP3, WAV or MP4."
+                )
+
+            media_part = types.Part.from_uri(
+                file_uri=remote_file.uri,
+                mime_type=mime_type,
+            )
+
         response = _generate_json_with_retry(client, model, prompt, media_part)
         if not response.text:
             raise RuntimeError(
                 "Gemini returned an empty response. Check model access and try again."
             )
         return extract_json(response.text)
+
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
@@ -441,6 +468,29 @@ def analyse_long_media(
                     "This video is longer than the conservative visual-analysis limit. "
                     "The app will extract its audio and analyse the French speech in chunks."
                 )
+
+        # Fast path for short WAV recordings (especially Streamlit microphone input).
+        # Read duration from the WAV header and send the original bytes inline to Gemini.
+        # This avoids launching FFmpeg, probing, transcoding, and creating a temporary chunk.
+        if not is_video and suffix == ".wav" and len(media_bytes) <= 18 * 1024 * 1024:
+            try:
+                with wave.open(io.BytesIO(media_bytes), "rb") as wav_file:
+                    short_audio_duration = wav_file.getnframes() / float(wav_file.getframerate())
+            except (wave.Error, EOFError, ZeroDivisionError):
+                short_audio_duration = None
+
+            if short_audio_duration is not None and 0 < short_audio_duration <= 60:
+                if progress_callback:
+                    progress_callback(0.15, "Sending short microphone recording directly to Gemini…")
+                if status_callback:
+                    status_callback(f"Analysing {short_audio_duration:.1f} seconds of audio directly; no conversion or chunking needed.")
+                prompt = build_prompt(task, target_level, context, False)
+                result = analyse_media(
+                    api_key, model, media_bytes, filename, "audio/wav", prompt
+                )
+                if progress_callback:
+                    progress_callback(1.0, "Analysis complete.")
+                return result
 
         # Audio-first pipeline: works for long audio and long videos and avoids video-frame tokens.
         temp_dir, chunks, duration = split_media_into_audio_chunks(media_bytes, filename)
@@ -653,8 +703,22 @@ with practice_tab:
                 status_label.success("All segments analysed and combined.")
                 st.success("Analysis complete. Your result has been saved to local history.")
             except Exception as exc:
-                st.error(f"Analysis failed: {exc}")
-                st.caption("Check the API key, model access, available Gemini quota, FFmpeg dependency and file format. If a long recording fails, retry; completed chunks are not yet resumed automatically.")
+                error_text = str(exc)
+                st.error(f"Analysis failed: {error_text}")
+                if "ACCESS_TOKEN_TYPE_UNSUPPORTED" in error_text or "401" in error_text or "UNAUTHENTICATED" in error_text:
+                    st.warning(
+                        "Gemini authentication was rejected. Revoke any API key "
+                        "you have shared publicly, create a fresh Gemini API key "
+                        "in Google AI Studio, update Streamlit → Manage app → "
+                        "Settings → Secrets (GEMINI_API_KEY), then reboot the app. "
+                        "Do not paste the key into chat or GitHub."
+                    )
+                st.caption(
+                    "Small audio chunks are sent inline to Gemini, avoiding the "
+                    "Gemini Files upload endpoint. Check model access, API key, "
+                    "quota, FFmpeg dependency and file format. If a long recording "
+                    "fails, retry; completed chunks are not yet resumed automatically."
+                )
 
     result = st.session_state.result
     if result:
