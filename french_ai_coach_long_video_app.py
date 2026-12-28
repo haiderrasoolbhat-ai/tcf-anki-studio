@@ -31,7 +31,7 @@ except ImportError:
 
 APP_DIR = Path(__file__).resolve().parent
 DB_PATH = APP_DIR / "coach_history.sqlite3"
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-3.5-flash"
 MAX_UPLOAD_MB = 200
 CHUNK_SECONDS = 10 * 60       # 10-minute audio segments
 CHUNK_DELAY_SECONDS = 3.2     # spaces generation calls below 20 RPM
